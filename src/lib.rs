@@ -35,12 +35,15 @@ pub mod receipt;
 pub mod topology;
 pub mod wire;
 
-pub use auth::ClientConfig;
-pub use client::{AsyncGNodeClient, GNodeClient};
+pub use auth::{ClientConfig, TlsConfig};
+#[cfg(feature = "async")]
+pub use client::AsyncGNodeClient;
+pub use client::GNodeClient;
 pub use error::{GNodeError, Result};
 pub use pq::{
-    derive_session_key, derive_session_keys, encapsulate, EncapsulationOutput, MlKem768Keypair,
-    SessionKeys,
+    derive_session_key, derive_session_keys, direct_channel_aad, encapsulate, open_channel_payload,
+    open_envelope, seal_channel_payload, seal_envelope, EncapsulationOutput, MlKem768Keypair,
+    PqChannelFrame, PqSealedEnvelope, SessionKeys,
 };
 pub use receipt::{body_hash, parse_pubkey_entry, signer_id, verify_receipt, Receipt};
 pub use topology::{

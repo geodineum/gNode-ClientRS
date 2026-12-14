@@ -452,7 +452,7 @@ fn verify_hmac_sha3_256(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 }
 
 #[inline]
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

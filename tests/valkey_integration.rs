@@ -21,10 +21,12 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "async")]
+use gnode_client::AsyncGNodeClient;
 use gnode_client::keys;
 use gnode_client::{
-    verify_receipt, AsyncGNodeClient, ClientConfig, CustomAxisDef, CustomDiscoverQuery,
-    CustomEntityUpsert, CustomTopologySpec, DiscoverQuery, FilterSpec, GNodeClient, GNodeError,
+    verify_receipt, ClientConfig, CustomAxisDef, CustomDiscoverQuery, CustomEntityUpsert,
+    CustomTopologySpec, DiscoverQuery, FilterSpec, GNodeClient, GNodeError, MlKem768Keypair,
     ObjectiveSpec, Receipt, ServiceDeclaration, StratifiedQuerySpec,
 };
 use serde_json::{json, Value};
@@ -513,10 +515,39 @@ fn sync_client_end_to_end_against_valkey() {
     assert_eq!(alg, "ed25519");
     assert!(verify_receipt(&receipt, &resolved_pk));
 
+    // 9. Post-quantum direct-channel open & handshake wire dispatch
+    let pq_kp = MlKem768Keypair::generate();
+    let pq_ek_hex = pq_kp.encapsulation_key_hex();
+    let ch_open = client
+        .channel_open_pq(
+            "peer_site",
+            "persistent",
+            &pq_ek_hex,
+            Some(json!({"ttl_seconds": 300})),
+        )
+        .unwrap()
+        .into_result("channel_open")
+        .unwrap();
+    assert_eq!(ch_open["echo_cmd"], "channel_open");
+    assert_eq!(ch_open["echo_params"]["target_site"], "peer_site");
+    assert_eq!(ch_open["echo_params"]["mode"], "persistent");
+    assert_eq!(ch_open["echo_params"]["pq_kem"], "ml-kem-768");
+    assert_eq!(ch_open["echo_params"]["pq_ek_hex"], pq_ek_hex);
+
+    let ch_hs = client
+        .pq_handshake("ch_test_01", &pq_ek_hex)
+        .unwrap()
+        .into_result("pq_handshake")
+        .unwrap();
+    assert_eq!(ch_hs["echo_cmd"], "pq_handshake");
+    assert_eq!(ch_hs["echo_params"]["channel_id"], "ch_test_01");
+    assert_eq!(ch_hs["echo_params"]["pq_ek_hex"], pq_ek_hex);
+
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 }
 
+#[cfg(feature = "async")]
 #[tokio::test]
 async fn async_client_end_to_end_against_valkey() {
     let vk = ValkeyGuard::start();
@@ -582,6 +613,26 @@ async fn async_client_end_to_end_against_valkey() {
         client.fcall("BAD_FN", &[], &[]).await,
         Err(GNodeError::DisallowedFcall { .. })
     ));
+
+    let pq_kp = MlKem768Keypair::generate();
+    let pq_ek_hex = pq_kp.encapsulation_key_hex();
+    let ch_open = client
+        .channel_open_pq("peer_async", "temporary", &pq_ek_hex, None)
+        .await
+        .unwrap()
+        .into_result("channel_open")
+        .unwrap();
+    assert_eq!(ch_open["echo_cmd"], "channel_open");
+    assert_eq!(ch_open["echo_params"]["pq_ek_hex"], pq_ek_hex);
+
+    let ch_hs = client
+        .pq_handshake("ch_async_01", &pq_ek_hex)
+        .await
+        .unwrap()
+        .into_result("pq_handshake")
+        .unwrap();
+    assert_eq!(ch_hs["echo_cmd"], "pq_handshake");
+    assert_eq!(ch_hs["echo_params"]["channel_id"], "ch_async_01");
 
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();

@@ -51,6 +51,19 @@ pub fn receipt_pubkeys_hash(constellation: &str) -> String {
     format!("{{{constellation}}}:gnode:receipt_pubkeys")
 }
 
+/// Service heartbeat key in a constellation family:
+/// `{constellation}:gnode:heartbeat:{env}:{service}:{node}`.
+#[inline]
+pub fn heartbeat_key(constellation: &str, env: &str, service: &str, node: &str) -> String {
+    format!("{{{constellation}}}:gnode:heartbeat:{env}:{service}:{node}")
+}
+
+/// Service event stream key: `{site}:gnode:events:{env}`.
+#[inline]
+pub fn events_stream(site: &str, env: &str) -> String {
+    format!("{{{site}}}:gnode:events:{env}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,6 +98,14 @@ mod tests {
         assert_eq!(
             receipt_pubkeys_hash("geodineum"),
             "{geodineum}:gnode:receipt_pubkeys"
+        );
+        assert_eq!(
+            heartbeat_key("geodineum", "production", "gschedule", "aesir"),
+            "{geodineum}:gnode:heartbeat:production:gschedule:aesir"
+        );
+        assert_eq!(
+            events_stream("gflow", "production"),
+            "{gflow}:gnode:events:production"
         );
     }
 }

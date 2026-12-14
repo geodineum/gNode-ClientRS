@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::auth::ClientConfig;
 use crate::error::{GNodeError, Result};
 use crate::keys;
+use crate::pq::{ALG_MLKEM768, ML_KEM_768_EK_LEN};
 use crate::receipt::parse_pubkey_entry;
 use crate::topology::{
     CustomDiscoverQuery, CustomEntityUpsert, CustomTopologySpec, DiscoverQuery, ServiceDeclaration,
@@ -50,6 +51,7 @@ impl std::fmt::Debug for GNodeClient {
 impl GNodeClient {
     /// Open a synchronous connection to ValKey using `config`.
     pub fn connect(config: ClientConfig) -> Result<Self> {
+        config.prepare_tls()?;
         let client = redis::Client::open(config.redis_url())?;
         let conn = client.get_connection()?;
         Ok(Self {
@@ -221,6 +223,35 @@ impl GNodeClient {
         self.send_command("custom_topo_checkpoint", json!({ "topology": topology }))
     }
 
+    /// Provision a direct inter-service channel (`channel_open`) carrying an
+    /// ML-KEM-768 encapsulation key (`pq_ek_hex`) for post-quantum key exchange.
+    pub fn channel_open_pq(
+        &mut self,
+        target_site: &str,
+        mode: &str,
+        pq_ek_hex: &str,
+        extra_params: Option<Value>,
+    ) -> Result<ResponseEnvelope> {
+        let params = build_channel_open_pq_params(
+            target_site,
+            mode,
+            &self.config.env,
+            pq_ek_hex,
+            extra_params,
+        )?;
+        self.send_command("channel_open", params)
+    }
+
+    /// Perform an ML-KEM-768 direct-channel handshake (`pq_handshake`).
+    pub fn pq_handshake(
+        &mut self,
+        channel_id: &str,
+        pq_ek_hex: &str,
+    ) -> Result<ResponseEnvelope> {
+        let params = build_pq_handshake_params(channel_id, pq_ek_hex)?;
+        self.send_command("pq_handshake", params)
+    }
+
     /// Resolve a receipt signer's `(alg, pubkey_bytes)` from
     /// `{constellation}:gnode:receipt_pubkeys`.
     pub fn resolve_receipt_pubkey(
@@ -280,12 +311,14 @@ impl GNodeClient {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Asynchronous gNode client backed by a [`redis::aio::MultiplexedConnection`].
+#[cfg(feature = "async")]
 pub struct AsyncGNodeClient {
     config: ClientConfig,
     client: redis::Client,
     conn: redis::aio::MultiplexedConnection,
 }
 
+#[cfg(feature = "async")]
 impl std::fmt::Debug for AsyncGNodeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AsyncGNodeClient")
@@ -294,9 +327,11 @@ impl std::fmt::Debug for AsyncGNodeClient {
     }
 }
 
+#[cfg(feature = "async")]
 impl AsyncGNodeClient {
     /// Open an asynchronous multiplexed connection to ValKey using `config`.
     pub async fn connect(config: ClientConfig) -> Result<Self> {
+        config.prepare_tls()?;
         let client = redis::Client::open(config.redis_url())?;
         let conn = client.get_multiplexed_async_connection().await?;
         Ok(Self {
@@ -498,6 +533,35 @@ impl AsyncGNodeClient {
             .await
     }
 
+    /// Provision a direct inter-service channel (`channel_open`) carrying an
+    /// ML-KEM-768 encapsulation key (`pq_ek_hex`) for post-quantum key exchange.
+    pub async fn channel_open_pq(
+        &mut self,
+        target_site: &str,
+        mode: &str,
+        pq_ek_hex: &str,
+        extra_params: Option<Value>,
+    ) -> Result<ResponseEnvelope> {
+        let params = build_channel_open_pq_params(
+            target_site,
+            mode,
+            &self.config.env,
+            pq_ek_hex,
+            extra_params,
+        )?;
+        self.send_command("channel_open", params).await
+    }
+
+    /// Perform an ML-KEM-768 direct-channel handshake (`pq_handshake`).
+    pub async fn pq_handshake(
+        &mut self,
+        channel_id: &str,
+        pq_ek_hex: &str,
+    ) -> Result<ResponseEnvelope> {
+        let params = build_pq_handshake_params(channel_id, pq_ek_hex)?;
+        self.send_command("pq_handshake", params).await
+    }
+
     /// Resolve a receipt signer's `(alg, pubkey_bytes)` from
     /// `{constellation}:gnode:receipt_pubkeys`.
     pub async fn resolve_receipt_pubkey(
@@ -559,6 +623,70 @@ impl AsyncGNodeClient {
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+fn validate_pq_ek_hex(pq_ek_hex: &str) -> Result<()> {
+    let bytes = hex::decode(pq_ek_hex)
+        .map_err(|e| GNodeError::Crypto(format!("invalid ML-KEM-768 pq_ek_hex: {e}")))?;
+    if bytes.len() != ML_KEM_768_EK_LEN {
+        return Err(GNodeError::Crypto(format!(
+            "invalid ML-KEM-768 encapsulation key length: expected {ML_KEM_768_EK_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn build_channel_open_pq_params(
+    target_site: &str,
+    mode: &str,
+    default_env: &str,
+    pq_ek_hex: &str,
+    extra_params: Option<Value>,
+) -> Result<Value> {
+    if target_site.trim().is_empty() {
+        return Err(GNodeError::Config(
+            "channel_open_pq target_site must not be empty".to_string(),
+        ));
+    }
+    if mode != "temporary" && mode != "persistent" {
+        return Err(GNodeError::Config(format!(
+            "channel_open_pq mode must be 'temporary' or 'persistent', got '{mode}'"
+        )));
+    }
+    validate_pq_ek_hex(pq_ek_hex)?;
+
+    let mut obj = match extra_params {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(GNodeError::Config(
+                "channel_open_pq extra_params must be a JSON object".to_string(),
+            ))
+        }
+    };
+
+    obj.insert("target_site".to_string(), json!(target_site));
+    obj.insert("mode".to_string(), json!(mode));
+    obj.entry("environment".to_string())
+        .or_insert_with(|| json!(default_env));
+    obj.insert("pq_kem".to_string(), json!(ALG_MLKEM768));
+    obj.insert("pq_ek_hex".to_string(), json!(pq_ek_hex));
+    Ok(Value::Object(obj))
+}
+
+fn build_pq_handshake_params(channel_id: &str, pq_ek_hex: &str) -> Result<Value> {
+    if channel_id.trim().is_empty() {
+        return Err(GNodeError::Config(
+            "pq_handshake channel_id must not be empty".to_string(),
+        ));
+    }
+    validate_pq_ek_hex(pq_ek_hex)?;
+    Ok(json!({
+        "channel_id": channel_id,
+        "pq_kem": ALG_MLKEM768,
+        "pq_ek_hex": pq_ek_hex,
+    }))
+}
 
 fn build_fcall_cmd(op: &str, func: &str, keys: &[&str], args: &[&str]) -> redis::Cmd {
     let mut cmd = redis::cmd(op);
@@ -711,5 +839,44 @@ mod tests {
 
         let plain = redis::Value::BulkString(b"hello".to_vec());
         assert_eq!(redis_value_to_json(plain), json!("hello"));
+    }
+
+    #[test]
+    fn pq_channel_open_and_handshake_param_builders_validate_inputs() {
+        let kp = crate::pq::MlKem768Keypair::generate();
+        let ek_hex = kp.encapsulation_key_hex();
+
+        let params = build_channel_open_pq_params(
+            "site_b",
+            "persistent",
+            "production",
+            &ek_hex,
+            Some(json!({"ttl_seconds": 600, "metadata": {"purpose": "sync"}})),
+        )
+        .unwrap();
+        assert_eq!(params["target_site"], "site_b");
+        assert_eq!(params["mode"], "persistent");
+        assert_eq!(params["environment"], "production");
+        assert_eq!(params["pq_kem"], "ml-kem-768");
+        assert_eq!(params["pq_ek_hex"], ek_hex);
+        assert_eq!(params["ttl_seconds"], 600);
+        assert_eq!(params["metadata"]["purpose"], "sync");
+
+        // Invalid mode, empty target, bad key length, non-object extra_params rejected
+        assert!(build_channel_open_pq_params("", "temporary", "prod", &ek_hex, None).is_err());
+        assert!(build_channel_open_pq_params("site_b", "invalid", "prod", &ek_hex, None).is_err());
+        assert!(build_channel_open_pq_params("site_b", "temporary", "prod", "deadbeef", None).is_err());
+        assert!(
+            build_channel_open_pq_params("site_b", "temporary", "prod", &ek_hex, Some(json!([])))
+                .is_err()
+        );
+
+        let hs = build_pq_handshake_params("ch_1234", &ek_hex).unwrap();
+        assert_eq!(hs["channel_id"], "ch_1234");
+        assert_eq!(hs["pq_kem"], "ml-kem-768");
+        assert_eq!(hs["pq_ek_hex"], ek_hex);
+
+        assert!(build_pq_handshake_params("", &ek_hex).is_err());
+        assert!(build_pq_handshake_params("ch_1234", "not-hex!").is_err());
     }
 }

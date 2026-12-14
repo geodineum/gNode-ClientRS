@@ -8,8 +8,7 @@ use thiserror::Error;
 /// Crate-wide result alias.
 pub type Result<T> = std::result::Result<T, GNodeError>;
 
-/// Errors returned by [`crate::GNodeClient`], [`crate::AsyncGNodeClient`], and
-/// helper modules.
+/// Errors returned by [`crate::GNodeClient`], async client, and helper modules.
 #[derive(Debug, Error)]
 pub enum GNodeError {
     /// Invalid or incomplete client configuration.
@@ -81,9 +80,9 @@ pub(crate) fn redact_credentials(input: &str) -> String {
         while let Some(rel) = out[search_from..].find(scheme) {
             let start = search_from + rel + scheme.len();
             let rest = &out[start..];
-            // Find end of authority segment (first '/', whitespace, or end of string)
+            // Find end of authority segment (first '/', '#', '?', whitespace, or end of string)
             let auth_end = rest
-                .find(|c: char| c == '/' || c.is_whitespace())
+                .find(|c: char| c == '/' || c == '#' || c == '?' || c.is_whitespace())
                 .unwrap_or(rest.len());
             let authority = &rest[..auth_end];
             if let Some(at_pos) = authority.rfind('@') {
@@ -113,9 +112,9 @@ mod tests {
         assert!(!scrubbed.contains("SuperSecret123!"));
         assert!(scrubbed.contains("redis://gnode_client_site:***@127.0.0.1:47445/0"));
 
-        let tls_leaked = "rediss://:OnlyPass@valkey.internal:6379";
+        let tls_leaked = "rediss://:OnlyPass@valkey.internal:6379#insecure";
         let tls_scrubbed = redact_credentials(tls_leaked);
         assert!(!tls_scrubbed.contains("OnlyPass"));
-        assert!(tls_scrubbed.contains("rediss://***@valkey.internal:6379"));
+        assert!(tls_scrubbed.contains("rediss://***@valkey.internal:6379#insecure"));
     }
 }

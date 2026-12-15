@@ -6,7 +6,7 @@
 //! - [`wire`]: Canonical RESP3 [`CommandEnvelope`], [`ResponseEnvelope`], and pre-I/O [`FcallAllowlist`].
 //! - [`client`]: Synchronous [`GNodeClient`] and asynchronous [`AsyncGNodeClient`] with identical method surfaces.
 //! - [`topology`]: Typed service declaration, one-topology discovery, Horon stratified/Pareto, and custom topology builders.
-//! - [`receipt`]: Byte-exact [`Receipt`] canonicalization and verification (`ed25519`, `ml-dsa-65`, `hybrid-ed25519-mldsa65`, `hmac-sha3-256`).
+//! - [`receipt`]: Byte-exact [`Receipt`] canonicalization and strict PQ verification (`hybrid-ed25519-mldsa65`, `ml-dsa-65`, `hmac-sha3-256`; standalone `ed25519` retired).
 //! - [`pq`]: FIPS 203 ML-KEM-768 encapsulation/decapsulation and SHA3-256 session key derivation.
 //!
 //! # Quick Start
@@ -45,7 +45,10 @@ pub use pq::{
     open_envelope, seal_channel_payload, seal_envelope, EncapsulationOutput, MlKem768Keypair,
     PqChannelFrame, PqSealedEnvelope, SessionKeys,
 };
-pub use receipt::{body_hash, parse_pubkey_entry, signer_id, verify_receipt, Receipt};
+pub use receipt::{
+    body_hash, hybrid_pubkey_from_seed, parse_pubkey_entry, signer_id, verify_receipt,
+    verify_receipt_strict, Receipt,
+};
 pub use topology::{
     CustomAxisDef, CustomDiscoverQuery, CustomEntityUpsert, CustomTopologySpec, DiscoverQuery,
     FilterSpec, ObjectiveSpec, ServiceDeclaration, StratifiedQuerySpec,

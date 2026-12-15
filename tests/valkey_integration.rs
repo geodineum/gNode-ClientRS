@@ -501,7 +501,7 @@ fn sync_client_end_to_end_against_valkey() {
         "{testsite}:res:req-pub-1",
         r#"{"pong":true}"#,
     );
-    let pk = receipt.sign_ed25519(&[9u8; 32]).unwrap();
+    let pk = receipt.sign_hybrid_from_seed(&[9u8; 64]).unwrap();
     let _: i64 = redis::cmd("HSET")
         .arg(keys::receipt_pubkeys_hash("geodineum"))
         .arg(&receipt.signer)
@@ -512,7 +512,7 @@ fn sync_client_end_to_end_against_valkey() {
         .resolve_receipt_pubkey("geodineum", &receipt.signer)
         .unwrap()
         .expect("pubkey should resolve");
-    assert_eq!(alg, "ed25519");
+    assert_eq!(alg, "hybrid-ed25519-mldsa65");
     assert!(verify_receipt(&receipt, &resolved_pk));
 
     // 9. Post-quantum direct-channel open & handshake wire dispatch

@@ -1,22 +1,24 @@
-//! Response receipt types and multi-algorithm cryptographic verification.
+//! Response receipt types and strict Post-Quantum cryptographic verification.
 //!
 //! [`Receipt`] and [`Receipt::canonical_bytes`] match
 //! `gNode/daemon/src/integration/receipt.rs` byte-for-byte.
 //!
-//! [`verify_receipt`] supports four algorithms (and fails closed on any unknown
-//! or empty algorithm, malformed hex, or truncated key/signature):
-//! - `ed25519` (32-byte public key, 64-byte signature)
-//! - `ml-dsa-65` (FIPS 204 ML-DSA-65: 1952-byte public key, 3309-byte signature)
+//! Standalone `ed25519` receipts are retired and rejected fail-closed.
+//! [`verify_receipt`] supports three PQ / symmetric algorithms (and fails closed
+//! on `ed25519`, any unknown or empty algorithm, malformed hex, or truncated
+//! key/signature):
 //! - `hybrid-ed25519-mldsa65` (`Ed25519 32B || ML-DSA-65 1952B` public key;
-//!   `Ed25519 64B || ML-DSA-65 3309B` signature — BOTH must verify)
+//!   `Ed25519 64B || ML-DSA-65 3309B` signature — BOTH strict Ed25519 and
+//!   FIPS 204 ML-DSA-65 must verify)
+//! - `ml-dsa-65` (FIPS 204 ML-DSA-65: 1952-byte public key, 3309-byte signature)
 //! - `hmac-sha3-256` (symmetric keyed RFC 2104 HMAC over SHA3-256, 32-byte MAC)
 
 use std::collections::HashMap;
 
-use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, Verifier as _};
+use ed25519_dalek::{Signature as Ed25519Signature, Signer as _};
 use ml_dsa::{
     EncodedSignature as MlDsaEncodedSignature, EncodedVerifyingKey as MlDsaEncodedVerifyingKey,
-    MlDsa65, Signature as MlDsaSignature, SigningKey as MlDsaSigningKey,
+    Keypair as MlDsaKeypair, MlDsa65, Signature as MlDsaSignature, SigningKey as MlDsaSigningKey,
     VerifyingKey as MlDsaVerifyingKey,
 };
 use serde::{Deserialize, Serialize};
@@ -28,7 +30,11 @@ use crate::error::{GNodeError, Result};
 /// Current receipt schema version (matches `gNode/daemon/src/integration/receipt.rs`).
 pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
 
-/// Algorithm ID for Ed25519 signatures.
+/// Canonical error returned when a retired standalone `ed25519` receipt is presented.
+pub const ERR_STANDALONE_ED25519_RETIRED: &str =
+    "standalone ed25519 receipts are retired; hybrid-ed25519-mldsa65 or PQ required";
+
+/// Retired algorithm ID for standalone Ed25519 (rejected fail-closed).
 pub const ALG_ED25519: &str = "ed25519";
 /// Algorithm ID for FIPS 204 ML-DSA-65 signatures.
 pub const ALG_ML_DSA_65: &str = "ml-dsa-65";
@@ -38,10 +44,13 @@ pub const ALG_HYBRID_ED25519_MLDSA65: &str = "hybrid-ed25519-mldsa65";
 pub const ALG_HMAC_SHA3_256: &str = "hmac-sha3-256";
 
 /// Byte lengths for supported signature schemes.
+pub const ED25519_SEED_LEN: usize = 32;
 pub const ED25519_PUBKEY_LEN: usize = 32;
 pub const ED25519_SIG_LEN: usize = 64;
+pub const ML_DSA_65_SEED_LEN: usize = 32;
 pub const ML_DSA_65_PUBKEY_LEN: usize = 1952;
 pub const ML_DSA_65_SIG_LEN: usize = 3309;
+pub const HYBRID_SEED_LEN: usize = ED25519_SEED_LEN + ML_DSA_65_SEED_LEN;
 pub const HYBRID_PUBKEY_LEN: usize = ED25519_PUBKEY_LEN + ML_DSA_65_PUBKEY_LEN;
 pub const HYBRID_SIG_LEN: usize = ED25519_SIG_LEN + ML_DSA_65_SIG_LEN;
 pub const HMAC_SHA3_256_LEN: usize = 32;
@@ -252,29 +261,24 @@ impl Receipt {
         })
     }
 
-    /// Sign this receipt in place using an Ed25519 32-byte seed.
-    pub fn sign_ed25519(&mut self, seed: &[u8; 32]) -> Result<Vec<u8>> {
-        let sk = ed25519_dalek::SigningKey::from_bytes(seed);
-        let pk = sk.verifying_key().to_bytes();
-        self.alg = ALG_ED25519.to_string();
-        let sig = sk.sign(&self.canonical_bytes()).to_bytes();
-        self.sig = hex::encode(sig);
-        self.signer = signer_id(&pk);
-        Ok(pk.to_vec())
-    }
-
-    /// Sign this receipt in place using a FIPS 204 ML-DSA-65 signing key.
+    /// Sign this receipt in place deterministically using a FIPS 204 ML-DSA-65
+    /// signing key (`sign_deterministic(canonical, b"")`, bit-identical to `gNode`).
     pub fn sign_ml_dsa_65(&mut self, sk: &MlDsaSigningKey<MlDsa65>) -> Result<Vec<u8>> {
-        use ml_dsa::{Keypair, Signer};
         let pk = sk.verifying_key().encode();
         self.alg = ALG_ML_DSA_65.to_string();
-        let sig = sk.sign(&self.canonical_bytes()).encode();
+        let msg = self.canonical_bytes();
+        let sig = sk
+            .expanded_key()
+            .sign_deterministic(&msg, b"")
+            .map_err(|e| GNodeError::Crypto(format!("ml-dsa-65 sign failed: {e}")))?
+            .encode();
         self.sig = hex::encode(sig.as_slice());
         self.signer = signer_id(pk.as_slice());
         Ok(pk.as_slice().to_vec())
     }
 
-    /// Sign this receipt in place using a hybrid Ed25519 + ML-DSA-65 pair.
+    /// Sign this receipt in place deterministically using a hybrid Ed25519 +
+    /// ML-DSA-65 pair (bit-identical to `gNode/daemon/src/pq_crypto.rs`).
     ///
     /// Returns the combined 1984-byte public key (`Ed25519 32B || ML-DSA-65 1952B`).
     pub fn sign_hybrid_ed25519_mldsa65(
@@ -282,7 +286,6 @@ impl Receipt {
         ed_seed: &[u8; 32],
         mldsa_sk: &MlDsaSigningKey<MlDsa65>,
     ) -> Result<Vec<u8>> {
-        use ml_dsa::{Keypair, Signer};
         let ed_sk = ed25519_dalek::SigningKey::from_bytes(ed_seed);
         let ed_pk = ed_sk.verifying_key().to_bytes();
         let mldsa_pk = mldsa_sk.verifying_key().encode();
@@ -295,7 +298,11 @@ impl Receipt {
         let msg = self.canonical_bytes();
 
         let ed_sig = ed_sk.sign(&msg).to_bytes();
-        let mldsa_sig = mldsa_sk.sign(&msg).encode();
+        let mldsa_sig = mldsa_sk
+            .expanded_key()
+            .sign_deterministic(&msg, b"")
+            .map_err(|e| GNodeError::Crypto(format!("ml-dsa-65 sign failed: {e}")))?
+            .encode();
 
         let mut combined_sig = Vec::with_capacity(HYBRID_SIG_LEN);
         combined_sig.extend_from_slice(&ed_sig);
@@ -304,6 +311,20 @@ impl Receipt {
         self.sig = hex::encode(&combined_sig);
         self.signer = signer_id(&combined_pk);
         Ok(combined_pk)
+    }
+
+    /// Sign this receipt in place deterministically from a 64-byte hybrid seed
+    /// (`ed25519_seed[32] || mldsa65_seed[32]`), returning the 1984-byte hybrid
+    /// public key. Bit-identical to `gNode/daemon/src/pq_crypto.rs::hybrid_sign`.
+    pub fn sign_hybrid_from_seed(&mut self, seed_64: &[u8; HYBRID_SEED_LEN]) -> Result<Vec<u8>> {
+        let ed_seed: [u8; ED25519_SEED_LEN] = seed_64[..ED25519_SEED_LEN]
+            .try_into()
+            .expect("32-byte ed25519 seed");
+        let pq_seed: [u8; ML_DSA_65_SEED_LEN] = seed_64[ED25519_SEED_LEN..]
+            .try_into()
+            .expect("32-byte mldsa65 seed");
+        let mldsa_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&pq_seed.into());
+        self.sign_hybrid_ed25519_mldsa65(&ed_seed, &mldsa_sk)
     }
 
     /// Authenticate this receipt in place using symmetric `hmac-sha3-256`.
@@ -321,28 +342,74 @@ impl Receipt {
     }
 }
 
+/// Deterministically derive the 1,984-byte hybrid public key
+/// (`Ed25519 32B || ML-DSA-65 1952B`) from a 64-byte hybrid seed
+/// (`ed25519_seed[32] || mldsa65_seed[32]`).
+pub fn hybrid_pubkey_from_seed(seed_64: &[u8; HYBRID_SEED_LEN]) -> Vec<u8> {
+    let ed_seed: [u8; ED25519_SEED_LEN] = seed_64[..ED25519_SEED_LEN]
+        .try_into()
+        .expect("32-byte ed25519 seed");
+    let pq_seed: [u8; ML_DSA_65_SEED_LEN] = seed_64[ED25519_SEED_LEN..]
+        .try_into()
+        .expect("32-byte mldsa65 seed");
+    let ed_pk = ed25519_dalek::SigningKey::from_bytes(&ed_seed)
+        .verifying_key()
+        .to_bytes();
+    let pq_pk = MlDsaSigningKey::<MlDsa65>::from_seed(&pq_seed.into())
+        .verifying_key()
+        .encode();
+    let mut out = Vec::with_capacity(HYBRID_PUBKEY_LEN);
+    out.extend_from_slice(&ed_pk);
+    out.extend_from_slice(pq_pk.as_slice());
+    out
+}
+
 /// Verify a [`Receipt`] against the producer's public key (or symmetric MAC key
-/// for `hmac-sha3-256`).
+/// for `hmac-sha3-256`), returning an explicit error on failure.
 ///
-/// Fails closed (`false`) on empty/unknown `alg`, invalid hex, wrong key or
-/// signature length, or any cryptographic verification failure.
-pub fn verify_receipt(receipt: &Receipt, pubkey_bytes: &[u8]) -> bool {
-    if receipt.alg.is_empty() || receipt.sig.is_empty() {
-        return false;
+/// Rejects retired standalone `ed25519` receipts fail-closed.
+pub fn verify_receipt_strict(receipt: &Receipt, pubkey_bytes: &[u8]) -> Result<()> {
+    if receipt.alg == ALG_ED25519 {
+        return Err(GNodeError::Crypto(
+            ERR_STANDALONE_ED25519_RETIRED.to_string(),
+        ));
     }
-    let sig_bytes = match hex::decode(&receipt.sig) {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
+    if receipt.alg.is_empty() || receipt.sig.is_empty() {
+        return Err(GNodeError::Crypto(
+            "receipt is unsigned (missing alg or sig)".to_string(),
+        ));
+    }
+    let sig_bytes = hex::decode(&receipt.sig)
+        .map_err(|_| GNodeError::Crypto("receipt signature is not valid hex".to_string()))?;
     let msg = receipt.canonical_bytes();
 
-    match receipt.alg.as_str() {
-        ALG_ED25519 => verify_ed25519(pubkey_bytes, &msg, &sig_bytes),
+    let ok = match receipt.alg.as_str() {
         ALG_ML_DSA_65 => verify_ml_dsa_65(pubkey_bytes, &msg, &sig_bytes),
         ALG_HYBRID_ED25519_MLDSA65 => verify_hybrid_ed25519_mldsa65(pubkey_bytes, &msg, &sig_bytes),
         ALG_HMAC_SHA3_256 => verify_hmac_sha3_256(pubkey_bytes, &msg, &sig_bytes),
-        _ => false,
+        other => {
+            return Err(GNodeError::Crypto(format!(
+                "unsupported receipt algorithm '{other}'"
+            )));
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(GNodeError::Crypto(format!(
+            "invalid {} signature",
+            receipt.alg
+        )))
     }
+}
+
+/// Verify a [`Receipt`] against the producer's public key (or symmetric MAC key
+/// for `hmac-sha3-256`).
+///
+/// Fails closed (`false`) on standalone `ed25519`, empty/unknown `alg`, invalid
+/// hex, wrong key or signature length, or any cryptographic verification failure.
+pub fn verify_receipt(receipt: &Receipt, pubkey_bytes: &[u8]) -> bool {
+    verify_receipt_strict(receipt, pubkey_bytes).is_ok()
 }
 
 /// Lowercase hex SHA-256 digest of a response body string.
@@ -401,7 +468,7 @@ pub fn hmac_sha3_256(key: &[u8], msg: &[u8]) -> [u8; HMAC_SHA3_256_LEN] {
     mac
 }
 
-fn verify_ed25519(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+fn verify_ed25519_strict(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Ok(pk_arr): std::result::Result<[u8; ED25519_PUBKEY_LEN], _> = pubkey.try_into() else {
         return false;
     };
@@ -411,13 +478,11 @@ fn verify_ed25519(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Ok(sig_arr): std::result::Result<[u8; ED25519_SIG_LEN], _> = sig.try_into() else {
         return false;
     };
-    vk.verify(msg, &Ed25519Signature::from_bytes(&sig_arr))
+    vk.verify_strict(msg, &Ed25519Signature::from_bytes(&sig_arr))
         .is_ok()
 }
 
 fn verify_ml_dsa_65(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    use ml_dsa::Verifier;
-
     if pubkey.len() != ML_DSA_65_PUBKEY_LEN || sig.len() != ML_DSA_65_SIG_LEN {
         return false;
     }
@@ -431,7 +496,7 @@ fn verify_ml_dsa_65(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         return false;
     };
     let vk = MlDsaVerifyingKey::<MlDsa65>::decode(&enc_vk);
-    vk.verify(msg, &decoded_sig).is_ok()
+    vk.verify_with_context(msg, b"", &decoded_sig)
 }
 
 fn verify_hybrid_ed25519_mldsa65(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
@@ -440,7 +505,7 @@ fn verify_hybrid_ed25519_mldsa65(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool 
     }
     let (ed_pk, mldsa_pk) = pubkey.split_at(ED25519_PUBKEY_LEN);
     let (ed_sig, mldsa_sig) = sig.split_at(ED25519_SIG_LEN);
-    verify_ed25519(ed_pk, msg, ed_sig) && verify_ml_dsa_65(mldsa_pk, msg, mldsa_sig)
+    verify_ed25519_strict(ed_pk, msg, ed_sig) && verify_ml_dsa_65(mldsa_pk, msg, mldsa_sig)
 }
 
 fn verify_hmac_sha3_256(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
@@ -469,42 +534,74 @@ mod tests {
     use ml_dsa::Generate;
 
     #[test]
-    fn golden_ed25519_vector_matches_gnode_daemon() {
-        // Exact vector from gNode/daemon/tests/receipt-vectors.json
-        let seed_bytes = hex::decode(
-            "0707070707070707070707070707070707070707070707070707070707070707",
-        )
-        .unwrap();
-        let seed: [u8; 32] = seed_bytes.try_into().unwrap();
+    fn golden_hybrid_pq_vector_matches_gnode_daemon_bit_for_bit() {
+        // Byte-identical shared fixture from gNode/daemon/tests/receipt-vectors.json
+        let raw = include_str!("../tests/receipt-vectors.json");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("valid receipt-vectors.json");
+
+        let hyb = &v["hybrid_ed25519_mldsa65"];
+        let seed_hex = hyb["signer_key"]["seed_hex"].as_str().unwrap();
+        let expected_pub_hex = hyb["signer_key"]["public_hex"].as_str().unwrap();
+        let expected_signer_id = hyb["signer_key"]["signer_id"].as_str().unwrap();
+        let expected_canonical = hyb["canonical_bytes_utf8"].as_str().unwrap();
+        let expected_sig_hex = hyb["signature_hex"].as_str().unwrap();
+
+        let seed_64: [u8; HYBRID_SEED_LEN] = hex::decode(seed_hex).unwrap().try_into().unwrap();
+        let derived_pk = hybrid_pubkey_from_seed(&seed_64);
+        assert_eq!(hex::encode(&derived_pk), expected_pub_hex);
 
         let mut r = Receipt::for_response(
             "req-1", "cmd", "ok", None, "site", "node", 42, "ref", "body",
         );
-        let pk = r.sign_ed25519(&seed).unwrap();
+        let pk = r.sign_hybrid_from_seed(&seed_64).unwrap();
 
-        assert_eq!(
-            hex::encode(&pk),
-            "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
-        );
-        assert_eq!(r.signer, "fe812c12f3ab4ce6");
-        assert_eq!(
-            String::from_utf8(r.canonical_bytes()).unwrap(),
-            "v=1\nalg=ed25519\ncid=req-1\ncmd=cmd\nst=ok\ne=\nss=site\nsn=node\nts=42\nbref=ref\nbh=230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5\npid=\nfid=\n"
-        );
-        assert_eq!(
-            r.sig,
-            "c2d062f2cf0cb4525dbf5da86629cf207767bba3164097c8454efbc8d728571507c3d2aeb328c142ccd3da1b9c631f2e246ac3cc5559a9a59499cf877c61f40c"
-        );
+        assert_eq!(pk, derived_pk);
+        assert_eq!(r.alg, ALG_HYBRID_ED25519_MLDSA65);
+        assert_eq!(hex::encode(&pk), expected_pub_hex);
+        assert_eq!(r.signer, expected_signer_id);
+        assert_eq!(String::from_utf8(r.canonical_bytes()).unwrap(), expected_canonical);
+        assert_eq!(r.sig, expected_sig_hex);
         assert!(verify_receipt(&r, &pk));
+        assert!(verify_receipt_strict(&r, &pk).is_ok());
 
-        // Tamper rejection
+        // Tamper content rejection
         let mut tampered = r.clone();
         tampered.status = "failed".to_string();
         assert!(!verify_receipt(&tampered, &pk));
 
+        // Flip 1 bit in Ed25519 half -> must fail
+        let mut bad_ed = r.clone();
+        let mut sig_bytes = hex::decode(&bad_ed.sig).unwrap();
+        sig_bytes[0] ^= 0x01;
+        bad_ed.sig = hex::encode(&sig_bytes);
+        assert!(!verify_receipt(&bad_ed, &pk));
+
+        // Flip 1 bit in ML-DSA-65 half -> must fail
+        let mut bad_pq = r.clone();
+        let mut sig_bytes = hex::decode(&bad_pq.sig).unwrap();
+        sig_bytes[ED25519_SIG_LEN + 7] ^= 0x80;
+        bad_pq.sig = hex::encode(&sig_bytes);
+        assert!(!verify_receipt(&bad_pq, &pk));
+
         // Wrong key rejection
-        let wrong_pk = [0u8; 32];
+        let wrong_pk = vec![0u8; HYBRID_PUBKEY_LEN];
         assert!(!verify_receipt(&r, &wrong_pk));
+
+        // Retired standalone ed25519 test case in shared fixture MUST fail closed
+        let rej = &v["rejected_standalone_ed25519"];
+        let rej_pk = hex::decode(rej["signer_key"]["public_hex"].as_str().unwrap()).unwrap();
+        let mut rej_r = Receipt::for_response(
+            "req-1", "cmd", "ok", None, "site", "node", 42, "ref", "body",
+        );
+        rej_r.alg = rej["alg"].as_str().unwrap().to_string();
+        rej_r.sig = rej["signature_hex"].as_str().unwrap().to_string();
+        rej_r.signer = rej["signer_key"]["signer_id"].as_str().unwrap().to_string();
+        assert!(!verify_receipt(&rej_r, &rej_pk));
+        let err = verify_receipt_strict(&rej_r, &rej_pk).unwrap_err().to_string();
+        assert!(
+            err.contains(rej["expected_error"].as_str().unwrap()),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -635,8 +732,8 @@ mod tests {
         r.wait_ms = Some(3);
         r.work_ms = Some(12);
         r.model = Some("qwen3".to_string());
-        let seed = [7u8; 32];
-        let pk = r.sign_ed25519(&seed).unwrap();
+        let seed = [7u8; HYBRID_SEED_LEN];
+        let pk = r.sign_hybrid_from_seed(&seed).unwrap();
 
         let map: HashMap<String, String> = r.to_fields().into_iter().collect();
         let decoded = Receipt::from_fields(&map).unwrap();

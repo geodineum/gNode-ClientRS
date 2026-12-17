@@ -65,7 +65,7 @@ pub struct Receipt {
     pub correlation_id: String,
     /// Command / action name (`cmd`).
     pub command: String,
-    /// Outcome status: `ok` | `failed` | `refused` (`st`).
+    /// Outcome status: `ok` | `failed` | `refused` | `relayed` (`st`).
     pub status: String,
     /// Optional failure reason (`e`).
     pub error: Option<String>,
@@ -93,6 +93,10 @@ pub struct Receipt {
     pub work_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rr_counter: Option<u64>,
 
     // ── signature envelope ──
     /// Schema version (`v`).
@@ -134,6 +138,8 @@ impl Receipt {
             wait_ms: None,
             work_ms: None,
             model: None,
+            placement: None,
+            rr_counter: None,
             v: RECEIPT_SCHEMA_VERSION,
             alg: String::new(),
             sig: String::new(),
@@ -200,6 +206,12 @@ impl Receipt {
         if let Some(ref m) = self.model {
             f.push(("model".to_string(), m.clone()));
         }
+        if let Some(ref p) = self.placement {
+            f.push(("placement".to_string(), p.clone()));
+        }
+        if let Some(c) = self.rr_counter {
+            f.push(("rr_counter".to_string(), c.to_string()));
+        }
         if !self.alg.is_empty() {
             f.push(("alg".to_string(), self.alg.clone()));
         }
@@ -254,6 +266,8 @@ impl Receipt {
             wait_ms: opt_u64("wait_ms")?,
             work_ms: opt_u64("work_ms")?,
             model: opt_str("model"),
+            placement: opt_str("placement"),
+            rr_counter: opt_u64("rr_counter")?,
             v,
             alg: fields.get("alg").cloned().unwrap_or_default(),
             sig: fields.get("sig").cloned().unwrap_or_default(),
@@ -732,10 +746,14 @@ mod tests {
         r.wait_ms = Some(3);
         r.work_ms = Some(12);
         r.model = Some("qwen3".to_string());
+        r.placement = Some("gflow@node-alpha".to_string());
+        r.rr_counter = Some(42);
         let seed = [7u8; HYBRID_SEED_LEN];
         let pk = r.sign_hybrid_from_seed(&seed).unwrap();
 
         let map: HashMap<String, String> = r.to_fields().into_iter().collect();
+        assert_eq!(map.get("placement").map(String::as_str), Some("gflow@node-alpha"));
+        assert_eq!(map.get("rr_counter").map(String::as_str), Some("42"));
         let decoded = Receipt::from_fields(&map).unwrap();
         assert_eq!(decoded, r);
         assert!(verify_receipt(&decoded, &pk));
